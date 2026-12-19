@@ -4,15 +4,34 @@
 
 Navigate a scene in Unreal directly from Solaris. Display the Unreal IN Houdini Render Settings LOP and choose Unreal Engine. The viewport automatically trades resolution for responsiveness while you move, then refines the picture when you stop. No preset selection or separate camera branch is required.
 
+[Install](#install) | [Auto 4K](#auto-4k)
+
+## Demos
+
+### Foliage and textured spheres - 0:48
+
+https://github.com/user-attachments/assets/42cb3a41-3fb5-413f-9a6b-96348d43303c
+
+### Navigating a planted courtyard - 1:14
+
+https://github.com/user-attachments/assets/fedc6bb0-40cc-484d-a588-9c53ebc6a065
+
+### Fabric and material variations - 0:39
+
+https://github.com/user-attachments/assets/497265d9-c5a4-4a8b-8127-212cd1ec4af0
+
+## Auto 4K
+
 | Viewport | Long edge | Internal screen percentage | Ray Reconstruction |
 | --- | --- | --- | --- |
-| Free view, moving or playing | Up to 1500 px | 50% | Off |
-| Free view, still for 2.5 seconds | Up to 4096 px, 9.44 MP cap | 66.67% | Requested when supported |
-| Scene camera | Stable output up to 4096 px, 9.44 MP cap | UE scales from 50% moving to 66.67% still | Requested when supported |
+| Scene camera or free view, moving or playing | Up to 1500 px | 50% | Off |
+| Scene camera or free view, still for 2.5 seconds | Up to 4096 px, 9.44 MP cap | 66.67% | Requested when supported |
 
-### Camera and TAB menu update
+Auto 4K keeps the lower resolution active throughout a drag or playback. To check framing, lock a scene camera to the viewport, dolly in and pause. The image should sharpen at the new position. Repeat in free perspective.
 
-A selected Solaris camera uses Unreal's internal resolution scaling. This avoids a timed settings recook that can interrupt a camera edit. At UHD, transferring full-size frames may be slower than free navigation. The plugin leaves camera transforms, keyframes and render camera targets alone. Check by locking a camera to the view, dollying in, waiting five seconds and comparing the framing. Repeat with a second camera and then in free perspective.
+Open **Unreal IN Houdini Diagnostics** to check the current mode. Mode changes are logged in `$HOUDINI_TEMP_DIR/hdUE/<process ID>/auto4k.log`.
+
+### Updating existing scenes
 
 Registration and first portable launch update the embedded TAB labels and submenus to **Unreal IN Houdini**. Internal operator IDs remain compatible with saved scenes. Restart Houdini after updating.
 

@@ -15,16 +15,48 @@ _dlss = False
 _rr = False
 _reason = "Waiting for Unreal"
 
-def scene_camera(vp):
-    path = str(vp.cameraPath() or "")
-    return path not in ("", "/") and "__HoudiniFreeCamera__" not in path
+_drag = False
+_IDLE_DELAY = 2.5
+
+def dragging(hou, vp):
+    # Hold navigation through pauses inside an orbit. Never intercept input
+    # or edit a scene camera. Ignore clicks in the parameter editor.
+    try:
+        from PySide6.QtWidgets import QApplication
+        from PySide6.QtCore import Qt
+        if not QApplication.mouseButtons() & (Qt.LeftButton | Qt.MiddleButton | Qt.RightButton):
+            return False
+        tab = hou.ui.paneTabUnderCursor()
+        return _drag or (tab is not None and tab.type() == hou.paneTabType.SceneViewer
+                         and tab.curViewport() == vp)
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+
+def motion_state(now, pose, pressed, playing, gap):
+    global _last, _since, _drag
+    changed = pose != _last
+    if changed or playing or pressed or _drag or (gap > .8 and now-gap-_since < _IDLE_DELAY):
+        _since = now
+    _last = pose
+    _drag = pressed
+    return now - _since >= _IDLE_DELAY
+
+def trace(state):
+    # One line per change, no camera transforms or per-frame I/O.
+    try:
+        import hdue_houdini as hd
+        folder = hd.log_directory()
+        folder.mkdir(exist_ok=True, parents=True)
+        with (folder/"auto4k.log").open("a",encoding="utf8") as f:
+            mode = "off" if not state else "idle" if state[0] else "moving"
+            f.write(f"{time.monotonic():.3f} {mode} dlss={bool(state and state[1])} rr={bool(state and state[0] and state[1] and state[2])}\n")
+    except Exception:
+        pass
 
 def apply(stage, state, frame):
     if not state:
         return
-    quality, dlss, rr = state
-    native = quality == "camera"
-    idle = native or quality
+    idle, dlss, rr = state
     path = stage.GetMetadata("renderSettingsPrimPath")
     prim = stage.GetPrimAtPath(path) if path else None
     if not prim or not prim.IsA(UsdRender.Settings):
@@ -51,13 +83,11 @@ def apply(stage, state, frame):
     frames = (warm.Get(frame) if warm else None) or 8
     prim.CreateAttribute("unreal:warmupFrames",t.Int).Set(max(1,min(8,frames)) if idle else 8)
     values = [
-        ("HdUE:InteractiveResolution", t.Bool, native),
+        ("HdUE:InteractiveResolution", t.Bool, False),
         ("AntiAliasingMethod", t.Int, 4),
         ("ScreenPercentage", t.Float, 66.67 if idle else 50.),
         ("NGX:DLSS:Enable", t.Bool, dlss),
         ("HdUE:DLSS:RayReconstruction", t.Bool, bool(dlss and rr and idle))]
-    if native:
-        values.append(("HdUE:InteractiveScreenPercentage", t.Float, 50.))
     if not idle:
         values.extend([("RayTracing:Shadows", t.Bool, False),("Shadow:Virtual:Enable", t.Bool, True)])
     for key,typ,value in values:
@@ -91,6 +121,7 @@ def update(node,state):
         else:
             node.setCachedUserData(_KEY,state)
         node.invalidateOutput()
+        trace(state)
 
 def current(hou):
     for viewer in hou.ui.paneTabs():
@@ -110,7 +141,7 @@ def current(hou):
 
 def tick():
     import hou
-    global _active,_last,_since,_poll,_check,_dlss,_rr,_reason
+    global _active,_last,_since,_drag,_poll,_check,_dlss,_rr,_reason
     if hou.hipFile.isShuttingDown() or hou.hipFile.isLoadingHipFile():
         return
     now = time.monotonic()
@@ -123,6 +154,7 @@ def tick():
         if node!=_active:
             old,_active = _active,node
             _last = None
+            _drag = False
             _since = now
             _check = 0
             if old is not None:
@@ -138,21 +170,17 @@ def tick():
                 _dlss,_rr,_reason = capabilities()
             except Exception as exc:
                 _dlss,_rr,_reason = False,False,"TSR: "+str(exc)
-        # Re-cooking the displayed LOP at the end of a camera drag can
-        # reload the authored transform. Keep the render product stable and
-        # let the UE bridge change only its internal sampling while moving.
-        if scene_camera(vp):
-            _last = None
-            update(node, ("camera", _dlss, _rr))
-            return
         cam = vp.defaultCamera()
         pose = (vp.cameraPath(),hou.frame(),tuple(round(x,6) for x in
             (tuple(vp.viewTransform().asTuple())+(cam.focalLength(),cam.orthoWidth())+
              tuple(cam.windowOffset())+tuple(cam.windowSize()))))
-        if pose!=_last or hou.playbar.isPlaying() or (gap>.8 and now-_since-gap<2.5):
-            _since = now
-            _last = pose
-        update(node,(now-_since>=2.5,_dlss,_rr))
+        idle = motion_state(now, pose, dragging(hou,vp), hou.playbar.isPlaying(), gap)
+        # One quality controller for both camera types. Avoid extra recooks
+        # during drag if the runtime becomes ready or a probe fails transiently.
+        previous = node.cachedUserData(_KEY)
+        if previous and not idle and not previous[0]:
+            return
+        update(node,(idle,_dlss,_rr))
     except hou.ObjectWasDeleted:
         _active = None
     except Exception as exc:
@@ -162,5 +190,5 @@ def tick():
 def diagnostics():
     import hou
     state = _active.cachedUserData(_KEY) if _active is not None else None
-    status = ("Scene camera (native scaling)" if state[0]=="camera" else "Idle" if state[0] else "Moving") if state else "Display Unreal IN Houdini Render Settings in an Unreal viewport"
+    status = ("Auto 4K | Idle" if state[0] else "Auto 4K | Moving (1500 px max)") if state else "Display Unreal IN Houdini Render Settings in an Unreal viewport"
     hou.ui.displayMessage("Unreal IN Houdini 1.0.0 | Rahul Girish\n"+status+"\n"+_reason,title="Unreal IN Houdini")
