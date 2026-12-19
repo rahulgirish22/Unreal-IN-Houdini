@@ -39,7 +39,7 @@ def apply(out):
     py=h/'python3.13libs'
     if not (py/'hdue_houdini.py').is_file():
         raise ValueError('Missing Houdini 22 integration.')
-    for name in ('make_settings.py','Launch_Unreal_IN_Houdini.cmd','README.md','LICENSE'):
+    for name in ('Register_Houdini.cmd','register_package.py','make_settings.py','Launch_Unreal_IN_Houdini.cmd','README.md','LICENSE'):
         shutil.copyfile(HERE/name,out/name)
     for name in ('unreal_viewport.py','materials_check.py','uiready.py'):
         shutil.copyfile(HERE/name,py/name)
@@ -64,5 +64,5 @@ if __name__=='__main__':
     base=Path(sys.argv[1] if len(sys.argv)>1 else input('Path to extracted hdUE folder containing runtime.json: ').strip().strip('"'))
     dest=Path(os.environ['LOCALAPPDATA'])/'Unreal IN Houdini'/'1.0.0'
     install(base,dest)
-    print('Launch with',dest/'Launch_Unreal_IN_Houdini.cmd')
+    print('For normal startup run',dest/'Register_Houdini.cmd')
     subprocess.run(['explorer.exe',str(dest)],check=False)

@@ -20,7 +20,7 @@ set "UIH_FAST_TRANSFER=1"
 set "UIH_HOLD_FRAME=1"
 set "HDUE_TRACE_TIMING="
 set "HDUE_TRACE_FILE="
-set "HOUDINI_PACKAGE_SKIPLIST=hdUE,Unreal IN Houdini"
+set "HOUDINI_PACKAGE_SKIPLIST=hdUE,RAhdUE,Unreal_IN_Houdini"
 set "PLUGIN=%HDUE%\plugin"
 set "INTEGRATION=%HDUE%\houdini"
 if not exist "%PLUGIN%\Release\hdUE_Houdini22.dll" goto fail
