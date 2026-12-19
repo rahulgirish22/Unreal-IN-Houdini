@@ -1,0 +1,50 @@
+{
+  "HdUnrealEngine": {
+    "valid": "env:HDUE_RUNTIME_CONFIG",
+    "menulabel": "Unreal Engine",
+    "menupriority": 30,
+    "allowbackgroundupdate": true,
+    "viewportrenderer": false,
+    "destroyifdeactivated": false,
+    "pauseonupdate": false,
+    "defaultpurposes": [
+      "default",
+      "render"
+    ],
+    "drawmodesupport": false,
+    "needsdepth": false,
+    "needsselection": true,
+    "depthstyle": "linear",
+    "aovsupport": true,
+    "statsdatapaths": {
+      "rendererStage": "rendererStage",
+      "totalClockTime": "totalClockTime",
+      "percentDone": "percentDone",
+      "peakMemory": "peakMemory",
+      "renderProgressAnnotation": "renderProgressAnnotation",
+      "renderStatsAnnotation": "renderStatsAnnotation"
+    },
+    "viewstats": [
+      "nativeActors",
+      "nativeMeshes",
+      "completedSamples"
+    ],
+    "husk.fast-exit": 1,
+    "husk.verbose_callback": "hdue_stats.py",
+    "husk.verbose_interval": 1,
+    "husk.stats_metadata": "",
+    "husk.metadata": {
+      "float OpenEXR:frame": "$frame",
+      "float OpenEXR:FramesPerSecond": "$fps",
+      "string OpenEXR:Software": "Unreal IN Houdini (Unreal Engine 5.8) $husk_version",
+      "string OpenEXR:cryptomatte/3ae39a5/name": "${render_stats.CryptoObject_name}",
+      "string OpenEXR:cryptomatte/3ae39a5/hash": "${render_stats.CryptoObject_hash}",
+      "string OpenEXR:cryptomatte/3ae39a5/conversion": "${render_stats.CryptoObject_conversion}",
+      "string OpenEXR:cryptomatte/3ae39a5/manifest": "${render_stats.CryptoObject_manifest}",
+      "string OpenEXR:cryptomatte/be359d6/name": "${render_stats.CryptoMaterial_name}",
+      "string OpenEXR:cryptomatte/be359d6/hash": "${render_stats.CryptoMaterial_hash}",
+      "string OpenEXR:cryptomatte/be359d6/conversion": "${render_stats.CryptoMaterial_conversion}",
+      "string OpenEXR:cryptomatte/be359d6/manifest": "${render_stats.CryptoMaterial_manifest}"
+    }
+  }
+}

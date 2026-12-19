@@ -1,0 +1,1303 @@
+--- a/cmake/Houdini.cmake
++++ b/cmake/Houdini.cmake
+@@ -36,7 +36,7 @@
+ target_link_libraries(hdUE PRIVATE hdue_client hdue_hdk opengl32 version
+     "${HDUE_HOUDINI_ROOT}/custom/houdini/dsolib/libpxr_hgi.lib" "${HDUE_HOUDINI_ROOT}/custom/houdini/dsolib/libpxr_garch.lib"
+     "${HDUE_HOUDINI_ROOT}/custom/houdini/dsolib/libpxr_hio.lib")
+-target_compile_options(hdUE PRIVATE /W3 /utf-8 /bigobj /Zi)
++target_compile_options(hdUE PRIVATE /W3 /utf-8 /bigobj /Z7)
+ # A Release PDB, archived per release (Package-Houdini.ps1 -Zip) so crash dumps from users can be symbolised.
+ target_link_options(hdUE PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+ set(HDUE_PLUGIN_NAME hdUEHoudini22)
+@@ -103,3 +103,15 @@
+     set_tests_properties(render_buffer_snapshots picking_bvh geom_subset_partition scene_bookkeeping subdivision_refine nurbs_sampling instance_transforms mesh_placement displacement_dice render_tag_purposes PROPERTIES ENVIRONMENT_MODIFICATION
+         "PATH=path_list_prepend:${HDUE_HOUDINI_ROOT}/bin;PATH=path_list_prepend:${HDUE_HOUDINI_ROOT}/python313")
+ endif()
++
++target_sources(hdUE PRIVATE src/hydra/viewport_transfer.cpp)
++target_link_libraries(hdUE PRIVATE d3d12 dxgi)
++if(BUILD_TESTING)
++    add_executable(viewport_transfer_test tests/viewport_transfer.cpp src/hydra/viewport_transfer.cpp src/hydra/render_buffer.cpp)
++    target_include_directories(viewport_transfer_test PRIVATE include src/hydra)
++    target_compile_definitions(viewport_transfer_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX HDUE_HYDRA_EXPORTS)
++    target_link_libraries(viewport_transfer_test PRIVATE hdue_hdk d3d12 dxgi)
++    add_test(NAME viewport_shared_transfer COMMAND viewport_transfer_test)
++    set_tests_properties(viewport_shared_transfer PROPERTIES ENVIRONMENT_MODIFICATION
++        "PATH=path_list_prepend:${HDUE_HOUDINI_ROOT}/bin;PATH=path_list_prepend:${HDUE_HOUDINI_ROOT}/python313")
++endif()
+--- a/src/hydra/color_management.cpp
++++ b/src/hydra/color_management.cpp
+@@ -205,6 +205,17 @@
+ }
+ }  // namespace
+ bool HdUESceneLinearIsRec709() { return management().identity; }
++void HdUEToSceneLinearBlock(float* rgba, size_t pixels) {
++#if defined(HDUE_HOUDINI)
++    const auto& m = management();
++    if (m.identity || !pixels) return;
++    OCIO::PackedImageDesc image(rgba, long(pixels), 1, 4);
++    m.toScene->apply(image);
++#else
++    (void)rgba;
++    (void)pixels;
++#endif
++}
+ void HdUEToSceneLinear(std::vector<float>& rgba) {
+ #if defined(HDUE_HOUDINI)
+     const auto& m = management();
+--- a/src/hydra/color_management.h
++++ b/src/hydra/color_management.h
+@@ -14,6 +14,7 @@
+ // Whether converting to the scene_linear colour space is needed.
+ bool HdUESceneLinearIsRec709();
+ // Linear Rec.709 RGBA pixels (UE's output) to scene_linear, in place.
++void HdUEToSceneLinearBlock(float* rgba, size_t pixels);
+ void HdUEToSceneLinear(std::vector<float>& rgba);
+ // Whether the OCIO config's default display and view is a display transform of its own (ACES, AgX), not an sRGB
+ // encode of scene_linear. UE turns its tone curve off when OCIO does the display (the OCIO viewport display, Movie
+--- a/src/hydra/delegate.cpp
++++ b/src/hydra/delegate.cpp
+@@ -68,6 +68,7 @@
+ #include "../houdini/diagnostics.h"
+ #include "hdue/viewport_api.h"
+ #include "gpu_frames.h"
++#include "viewport_transfer.h"
+ #include "pxr/imaging/hgi/tokens.h"
+ #endif
+ 
+@@ -927,7 +928,16 @@
+     const bool textured = !image.texels.empty() && texture.uvSet < mesh.uvs.size();
+     if (!texture.file.empty() && !textured)
+         batchWarning("cannot displace with " + texture.file + " (unreadable, or the mesh lacks its UVs)");
+-    if (textured) HdUEDice(mesh, HdUEDiceLevels(mesh.indices.size() / 3, size_t(image.width) * image.height));
++    GfVec4f bias = texture.bias;
++    if (textured) {
++        const bool autoDice = state.setting<bool>("displaceAutoDice", true);
++        const int cap = std::clamp(state.setting<int>("displaceLevelCap", 10), 0, 10);
++        const float zero = std::clamp(state.setting<float>("displaceZeroBias", 0.f), 0.f, 1.f);
++        bias -= texture.scale * zero;
++        if (autoDice && cap > 0)
++            HdUEDice(mesh, std::min(cap, HdUEDiceLevels(mesh.indices.size() / 3, size_t(image.width) * image.height)));
++        trace("RA054 displacement auto=%d cap=%d zero=%.4f triangles=%zu\n",int(autoDice),cap,zero,mesh.indices.size()/3);
++    }
+     const auto& m = material->second.uvTransform;
+     HdUEDisplace(
+         mesh,
+@@ -935,7 +945,7 @@
+             if (!textured) return constant;
+             const float u = mesh.uvs[texture.uvSet][i][0], v = 1 - mesh.uvs[texture.uvSet][i][1];  // UE UVs
+             return image.sample(GfVec2f(m[0] * u + m[1] * v + m[2], m[3] * u + m[4] * v + m[5]), texture.wrap,
+-                                texture.scale, texture.bias, texture.mask);
++                                texture.scale, bias, texture.mask);
+         },
+         textured);
+     return mesh;
+@@ -2189,6 +2199,8 @@
+     std::vector<HdUERenderBuffer*>
+         extraBeauties_;  // further render vars of the beauty (C in one product, Ci in another)
+     std::chrono::steady_clock::time_point lastRequestAt_{};
++    std::chrono::steady_clock::time_point lastPresentedAt_{};
++    bool reportedTransfer_ = false;
+     // GBuffer AOVs render one by one after the beauty converges, from its camera.
+     std::unique_ptr<HdUERenderBuffer> internalColor_;  // beauty target when no color AOV is bound
+     HdueRenderRequest beautyRequest_{};
+@@ -2201,13 +2213,56 @@
+     HdUERenderBuffer* gpuBuffers_[2] = {};
+     uint64_t gpuFrame_ = 0;
+     bool gpuUnsupported_ = false;  // UE refused shared frames once: never configured again (it did, every Execute)
+-    void syncGpuFrames(HdUEState& s, HdUERenderBuffer& buffer, HdUERenderBuffer* depth) {
++    std::unique_ptr<ra041::Transfer> transfer_;
++    bool checkedPath_ = false;
++    // Start the next asynchronous transfer before a potentially long engine tick.
++    // A prefetched snapshot is never published until current buffer bindings are validated.
++    ra041::View early_;
++    bool earlyFailed_ = false;
++    void prefetchShared(HdUEState& s) {
++        if (!transfer_ || !s.session || !gpuOptions_.enabled || earlyFailed_ || early_.id ||
++            s.lastFrame.converged) return;
++        const auto& api=s.backend->api();
++        HdueFrameInfo f{};
++        f.struct_size=sizeof(f);
++        if (api.poll_gpu_frame(s.session,&f)!=HDUE_OK || f.converged || f.width!=s.width ||
++            f.height!=s.height || f.generation>s.generation) return;
++        earlyFailed_=!transfer_->step(api,s.session,&f,early_);
++        if (early_.id) trace("RA042 prefetch %llu %ux%u age %.2f ms\n",
++            (unsigned long long)early_.id,early_.width,early_.height,early_.ageMs);
++    }
++    void syncGpuFrames(HdUEState& s, HdUERenderBuffer& buffer, HdUERenderBuffer* depth, HdUERenderBuffer* cameraDepth) {
+         const auto frames = s.locked([&] { return s.gpuFrames; });
+         const auto& api = s.backend->api();
+         HdueGpuOptions options{sizeof(options)};
+         options.enabled =
+             frames && !frames->failed() && !gpuUnsupported_ && subframes_ <= 1 && HdUESceneLinearIsRec709();
+-        options.depth = depth != nullptr;
++        static const bool useTransfer = TfGetenvBool("UIH_SHARED_TRANSFER", false);
++        auto* z = depth ? depth : cameraDepth;
++        const auto colorFormat=buffer.GetFormat();
++        const bool compatibleColor = colorFormat==HdFormatFloat16Vec4 || colorFormat==HdFormatFloat32Vec4 ||
++                                     colorFormat==HdFormatFloat32Vec3;
++        const bool native = useTransfer && selfHost().continuous && !frames && !gpuUnsupported_ &&
++                            beautyRequest_.mode == HDUE_REALTIME && subframes_ <= 1 &&
++                            uint64_t(s.width) * s.height <= 9437184 && s.width <= 4096 && s.height <= 4096 &&
++                            compatibleColor && (!z || z->GetFormat() == HdFormatFloat32) &&
++                            !(depth && cameraDepth) && extraBeauties_.empty();
++        if (useTransfer && (!checkedPath_ || native != bool(transfer_))) {
++            trace("RA041 path=%s size=%ux%u half=%d rec709=%d depth=%d cameraDepth=%d gl=%d extras=%zu mode=%d\n",
++                  native ? "D3D12" : "CPU", s.width, s.height, int(buffer.GetFormat() == HdFormatFloat16Vec4),
++                  int(HdUESceneLinearIsRec709()), !!depth, !!cameraDepth, !!frames, extraBeauties_.size(),
++                  int(beautyRequest_.mode));
++            trace("RA041 colour=%s format=%d transform=%s depthFormat=%d\n",
++                  colorFormat==HdFormatFloat32Vec4 ? "RGBA32F" : colorFormat==HdFormatFloat32Vec3 ? "RGB32F" :
++                  colorFormat==HdFormatFloat16Vec4 ? "RGBA16F" : "unsupported", int(colorFormat),
++                  HdUESceneLinearIsRec709() ? "identity" : "OCIO", z ? int(z->GetFormat()) : -1);
++            checkedPath_ = true;
++        }
++        if (native) {
++            options.enabled = 1;
++            if (!transfer_) transfer_ = std::make_unique<ra041::Transfer>();
++        } else if (transfer_) { transfer_.reset(); early_={}; earlyFailed_=false; }
++        options.depth = native ? z != nullptr : depth != nullptr;
+         options.color_scale = s.exposed() ? lens_[3] : 1.f;  // camera exposure, as the CPU path applies it
+         options.depth_scale = float(1 / centimetersPerUnit_);
+         if (std::memcmp(&options, &gpuOptions_, sizeof(options)) || gpuBuffers_[0] != &buffer ||
+@@ -2219,7 +2274,7 @@
+             }
+             for (auto* bound : {&buffer, depth})
+                 if (bound) bound->setResource(nullptr);
+-            if (options.enabled) {
++            if (options.enabled && !native) {
+                 frames->setSession(s.session);
+                 buffer.setResource([frames, target = &buffer] {
+                     return frames->color(target->GetWidth(), target->GetHeight(), target->IsConverged());
+@@ -2230,10 +2285,59 @@
+             gpuBuffers_[0] = &buffer;
+             gpuBuffers_[1] = depth;
+         }
+-        if (!options.enabled) return;
++        if (!options.enabled) {
++            if (native) {
++                trace("RA041 fallback: backend rejected shared frames\n");
++                transfer_.reset();
++            }
++            return;
++        }
+         HdueFrameInfo frame{};
+         frame.struct_size = sizeof(frame);
+         const auto polled = api.poll_gpu_frame(s.session, &frame);
++        if (native) {
++            // Shared frames are for feedback. Never let an intermediate overwrite a completed beauty.
++            const bool final = s.lastFrame.converged && s.lastFrame.generation == s.generation;
++            const bool offer = polled == HDUE_OK && frame.width == s.width && frame.height == s.height &&
++                               !final && !frame.converged && frame.generation <= s.generation;
++            ra041::View ready;
++            const bool ok = !earlyFailed_ && (polled == HDUE_PENDING || polled == HDUE_OK) &&
++                            transfer_->step(api, s.session, offer ? &frame : nullptr, ready);
++            if (!ready.id && early_.id) ready=std::move(early_);
++            early_={};
++            earlyFailed_=false;
++            if (!ok) {
++                trace("RA041 fallback: poll=%d %s\n", int(polled), transfer_->error());
++                options.enabled = 0;
++                gpuUnsupported_ = true;
++                s.backend->require(api.configure_gpu_frames(s.session, &options), "disable D3D12 transfer");
++                gpuOptions_ = options;
++                transfer_.reset();
++            } else if (!final && ready.id && ready.generation <= s.generation && ready.width == s.width &&
++                       ready.height == s.height && bool(ready.data[1]) == bool(z)) {
++                const auto t = std::chrono::steady_clock::now();
++                if (z && !z->presentShared(s.width, s.height, HdFormatFloat32, ready.data[1], ready.pitch[1])) return;
++                const bool direct=colorFormat==HdFormatFloat16Vec4 && HdUESceneLinearIsRec709();
++                static const bool fused = TfGetenvBool("UIH_FUSED_OCIO", true);
++                const bool shown=direct ? buffer.presentShared(s.width,s.height,HdFormatFloat16Vec4,ready.data[0],ready.pitch[0])
++                                        : buffer.presentConverted(s.width,s.height,ready.data[0],ready.pitch[0],HdUEToSceneLinear, fused ? HdUEToSceneLinearBlock : nullptr);
++                if (!shown) return;
++                s.locked([&] {
++                    ++s.publishedFrames;
++                    s.sharedGeneration = ready.generation;
++                    s.sharedSamples = 0;
++                });
++                const auto end = std::chrono::steady_clock::now();
++                const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
++                trace("RA041 presented %llu %ux%u generation %llu/%llu queue-to-poll %.2f ms publish %.2f ms gap %.2f ms pitch %u/%u\n",
++                      (unsigned long long)ready.id, s.width, s.height, (unsigned long long)ready.generation,
++                      (unsigned long long)s.generation, ready.ageMs, ms(end-t),
++                      lastPresentedAt_.time_since_epoch().count() ? ms(end-lastPresentedAt_) : 0.0,
++                      ready.pitch[0], ready.pitch[1]);
++                lastPresentedAt_ = end;
++            }
++            return;
++        }
+         if (polled == HDUE_NOT_SUPPORTED) {  // UE cannot share textures here; its draws are all read back again
+             buffer.setResource(nullptr);
+             if (depth) depth->setResource(nullptr);
+@@ -2858,6 +2962,9 @@
+             s.executeThread = GetCurrentThreadId();
+ #endif
+             if (!selfHost().pumping) {
++#if defined(HDUE_HOUDINI)
++                prefetchShared(s);
++#endif
+                 const auto tickStart = Clock::now();
+                 selfHost()
+                     .tick();  // pumps run right after the loop's tick: a second one doubled each frame's engine cost
+@@ -3024,6 +3131,7 @@
+                 s.height = buffer->GetHeight();
+                 s.lastFrame = {};
+                 lastFrame_ = 0;
++                lastPresentedAt_ = {};
+                 settingsVersion_ = ~uint64_t(0);  // render the new size from scratch
+             }
+         recreate:
+@@ -3050,6 +3158,8 @@
+                 depthEnabled_ = false;
+ #if defined(HDUE_HOUDINI)
+                 gpuOptions_ = {};
++                transfer_.reset();
++                checkedPath_ = false; early_={}; earlyFailed_=false;
+ #endif
+                 changed = true;
+             }
+@@ -3189,6 +3299,30 @@
+             HdueFrameInfo frame{};
+             frame.struct_size = sizeof(frame);
+             const auto result = s.backend->api().poll_frame(s.session, &frame);
++            static const bool fastEnabled = TfGetenvBool("UIH_FAST_TRANSFER", true);
++            const bool fast = fastEnabled && selfHost().continuous && subframes_ <= 1;
++            if (timing && !reportedTransfer_) {
++                trace("RAhdUE transfer fast=%d f16c=%d half=%d depth=%d cameraDepth=%d\n", int(fast),
++                      int(HdUERenderBuffer::supportsHalfTransfer()), int(buffer->GetFormat() == HdFormatFloat16Vec4),
++                      !!depth, !!cameraDepth);
++                reportedTransfer_ = true;
++            }
++            // Avoid paying for obsolete progress images on a fresh camera move. Never starve continuous
++            // input, skip first presentation or discard a completed current image at rest.
++            const bool moved = view != view_ || projection != projection_ || lens != lens_;
++            const bool large = uint64_t(frame.width) * frame.height >= 3500000;
++            const auto now = Clock::now();
++            const bool hasImage = lastPresentedAt_ != Clock::time_point{};
++            const bool urgent = moved && now - lastRequestAt_ > std::chrono::milliseconds(250) &&
++                                now - lastPresentedAt_ < std::chrono::milliseconds(150);
++            const bool settling = !moved && !frame.converged && frame.generation == s.generation &&
++                                  now - lastRequestAt_ > std::chrono::milliseconds(300) &&
++                                  now - lastPresentedAt_ < std::chrono::milliseconds(85);
++            const bool deferCopy = fast && large && hasImage && !changed && (urgent || settling);
++            if (deferCopy && result == HDUE_OK && frame.frame_id != lastFrame_) {
++                if (timing) trace("RAhdUE coalesce frame %llu camera=%d\n", (unsigned long long)frame.frame_id, int(moved));
++                lastFrame_ = frame.frame_id;
++            }
+             // The newest finished frame always shows, as in UE's own viewport: one for a previous camera, setting or
+             // scene stays up until the current request's frames arrive, so the viewport never blanks or stalls. Only
+             // frames of the current request count as converged.
+@@ -3211,33 +3345,46 @@
+                     // The Render Thread may publish another completed frame
+                     // between poll and copy. Retry on the next Execute without
+                     // blocking or publishing bytes from the wrong frame.
++                    if (fast) {
++                        buffer->recycleScratch(std::move(pixels));
++                        if (!depthPixels.empty()) (depth ? depth : cameraDepth)->recycleScratch(std::move(depthPixels));
++                    }
+                     ++s.staleFrameRetries;
+                 } else {
+                     s.backend->require(copy, "copy_frame");
+                     if (depth || cameraDepth) {
+                         s.backend->require(depthCopy, "copy_depth");
+-                        // cameraDepth is linear; so is depth for Houdini (UsdRenderers.json depthstyle linear), else
+-                        // clip-space [0,1].
+-                        std::vector<float> clip;
++#if defined(HDUE_HOUDINI)
++                        auto* z = depth ? depth : cameraDepth;
++                        if (fast && !(depth && cameraDepth) && centimetersPerUnit_ > 0 &&
++                            z->GetFormat() == HdFormatFloat32) {
++                            z->publish(frame, std::move(depthPixels), 1, true, centimetersPerUnit_);
++                        } else
++#endif
++                        {
++                            // cameraDepth is linear; so is depth for Houdini (UsdRenderers.json depthstyle linear), else
++                            // clip-space [0,1].
++                            std::vector<float> clip;
+ #if !defined(HDUE_HOUDINI)
+-                        if (depth) clip.resize(depthPixels.size());
++                            if (depth) clip.resize(depthPixels.size());
+ #endif
+-                        WorkParallelForN(depthPixels.size(), [&](size_t begin, size_t end) {
+-                            for (size_t i = begin; i < end; ++i) {
+-                                float& value = depthPixels[i];
+-                                if (!clip.empty()) clip[i] = HdUEProjectDepth(value, projection_, centimetersPerUnit_);
+-                                value = value > 0 && std::isfinite(value) ? float(value / centimetersPerUnit_)
+-                                                                          : std::numeric_limits<float>::max();
++                            WorkParallelForN(depthPixels.size(), [&](size_t begin, size_t end) {
++                                for (size_t i = begin; i < end; ++i) {
++                                    float& value = depthPixels[i];
++                                    if (!clip.empty()) clip[i] = HdUEProjectDepth(value, projection_, centimetersPerUnit_);
++                                    value = value > 0 && std::isfinite(value) ? float(value / centimetersPerUnit_)
++                                                                              : std::numeric_limits<float>::max();
++                                }
++                            });
++                            auto& depthValues = clip.empty() ? depthPixels : clip;
++                            if (cameraDepth) {
++                                if (depth && &depthValues == &depthPixels)
++                                    cameraDepth->publish(frame, depthPixels, 1);
++                                else
++                                    cameraDepth->publish(frame, std::move(depthPixels), 1);
+                             }
+-                        });
+-                        auto& depthValues = clip.empty() ? depthPixels : clip;
+-                        if (cameraDepth) {
+-                            if (depth && &depthValues == &depthPixels)
+-                                cameraDepth->publish(frame, depthPixels, 1);
+-                            else
+-                                cameraDepth->publish(frame, std::move(depthPixels), 1);
++                            if (depth) depth->publish(frame, std::move(depthValues), 1);
+                         }
+-                        if (depth) depth->publish(frame, std::move(depthValues), 1);
+                     }
+                     if (subframes_ > 1 && frame.converged) {
+                         // One converged sub-frame: add it and publish the running average.
+@@ -3268,7 +3415,8 @@
+                         // scene_linear role.
+                         HdUEToSceneLinear(pixels);
+                         for (auto* extra : extraBeauties_) extra->publish(frame, pixels, 4);
+-                        buffer->publish(frame, std::move(pixels), 4);
++                        buffer->publish(frame, std::move(pixels), 4, fast);
++                        lastPresentedAt_ = Clock::now();
+                         publishMs = ms(publishStart, Clock::now());
+                         s.locked([&] {  // hdue_get_viewport_status reads both under the lock
+                             ++s.publishedFrames;
+@@ -3662,7 +3810,7 @@
+             }
+ #if defined(HDUE_HOUDINI)
+             const auto gpuStart = Clock::now();
+-            syncGpuFrames(s, *buffer, depth);
++            syncGpuFrames(s, *buffer, depth, cameraDepth);
+             if (const double gpuMs = ms(gpuStart, Clock::now()); gpuMs > 50)
+                 trace("hdUE slow GPU frame sync: %.1f ms\n", gpuMs);
+ #endif
+@@ -4087,6 +4235,9 @@
+          VtValue(HdUESettingDefaults::autoViewerLight)},
+         {"Motion blur", TfToken("motionBlur"), VtValue(HdUESettingDefaults::motionBlur)},
+         {"Motion blur samples", TfToken("motionSamples"), VtValue(HdUESettingDefaults::motionSamples)},
++        {"Automatic displacement subdivision", TfToken("displaceAutoDice"), VtValue(true)},
++        {"Displacement subdivision cap", TfToken("displaceLevelCap"), VtValue(10)},
++        {"Displacement zero level", TfToken("displaceZeroBias"), VtValue(0.f)},
+         {"Subdivision level", TfToken("subdivisionLevel"), VtValue(HdUESettingDefaults::subdivisionLevel)},
+         {"Max subdivision level", TfToken("maxSubdivisionLevel"), VtValue(HdUESettingDefaults::maxSubdivisionLevel)},
+         {"Tonemapper", TfToken("tonemapper"), VtValue(HdUESettingDefaults::tonemapper)},
+@@ -4267,6 +4418,19 @@
+     if (key == TfToken("houdini:frame") || key == TfToken("houdini:fps")) {
+         HdUETimeFromFrame(*state_);
+         ++state_->requestSettingsRevision;
++    }
++    if (key == TfToken("displaceAutoDice") || key == TfToken("displaceLevelCap") ||
++        key == TfToken("displaceZeroBias")) {
++        for (const auto& [id, mesh] : state_->meshes) {
++            const auto it = state_->materials.find(mesh.material);
++            if (it == state_->materials.end() || it->second.textures[HDUE_TEXTURE_DISPLACEMENT].file.empty()) continue;
++            state_->dirtyMeshes.insert(id);
++            if (mesh.released) {
++                state_->fullUploads.insert(id);
++                state_->repull.insert(mesh.sourceId);
++            }
++        }
++        ++state_->revision;
+     }
+     if (key == TfToken("subdivisionLevel") || key == TfToken("maxSubdivisionLevel")) {
+         state_->pendingAllDirty |= HdChangeTracker::DirtyTopology;
+--- a/src/hydra/delegate.h
++++ b/src/hydra/delegate.h
+@@ -588,7 +588,13 @@
+     bool IsConverged() const override;
+     // Publishes a top-down float image with sourceChannels per pixel (0: the format's), stored bottom-up in the
+     // buffer's format; channels the buffer has and the image lacks are filled (alpha 1).
+-    void publish(const HdueFrameInfo&, std::vector<float> pixels, size_t sourceChannels = 0);
++    void publish(const HdueFrameInfo&, std::vector<float> pixels, size_t sourceChannels = 0, bool fastTransfer = false, double depthUnits = 0);
++    bool presentShared(uint32_t width, uint32_t height, HdFormat expected,
++                       std::shared_ptr<uint8_t> data, uint32_t pitch);
++    bool presentConverted(uint32_t width, uint32_t height, std::shared_ptr<uint8_t> data,
++                          uint32_t pitch, void (*convert)(std::vector<float>&), void (*block)(float*, size_t) = nullptr);
++    static bool supportsHalfTransfer();
++    void recycleScratch(std::vector<float>&& data);
+     std::vector<float> takeSpare(size_t size);  // a previous frame's float allocation, sized for the next publish
+     void invalidate();
+     std::string allocationError() const {
+@@ -614,6 +620,8 @@
+     bool spareWanted_ = false;  // takeSpare was called: publish keeps the float image (else it would hold a frame)
+     std::string allocationError_;
+     std::shared_ptr<std::vector<uint8_t>> pixels_, pinned_;  // in format_
++    std::shared_ptr<uint8_t> shared_, mappedShared_;  // alias the immutable GPU readback allocation
++    std::shared_ptr<std::vector<float>> converted_[3];
+     std::vector<uint8_t> spareBytes_;  // the replaced frame's storage, reused unless a Map still holds it
+     std::vector<float> spare_;         // the last published float image, handed back by takeSpare
+     std::function<VtValue()> resource_;
+--- /dev/null
++++ b/src/hydra/viewport_transfer.cpp
+@@ -0,0 +1,230 @@
++#include "viewport_transfer.h"
++#include <windows.h>
++#include <d3d12.h>
++#include <dxgi1_4.h>
++#include <wrl/client.h>
++#include <chrono>
++#include <cstring>
++#include <mutex>
++#include <vector>
++#include <algorithm>
++#include <cstdio>
++#include <stdexcept>
++#include <utility>
++
++namespace ra041 {
++using Microsoft::WRL::ComPtr;
++using Clock = std::chrono::steady_clock;
++namespace {
++void check(HRESULT hr, const char* what) {
++    if (SUCCEEDED(hr)) return;
++    char msg[192];
++    std::snprintf(msg, sizeof msg, "%s HRESULT 0x%08lx", what, static_cast<unsigned long>(hr));
++    throw std::runtime_error(msg);
++}
++struct Handles {
++    HdueGpuFrame frame{sizeof(HdueGpuFrame)};
++    ~Handles() {
++        auto drop = [](uint64_t h) { if (h) CloseHandle(reinterpret_cast<HANDLE>(h)); };
++        for (auto h : frame.color) drop(h);
++        for (auto h : frame.depth) drop(h);
++        drop(frame.ready_fence);
++        drop(frame.release_fence);
++    }
++};
++struct Plane {
++    ComPtr<ID3D12Resource> resource;
++    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
++    uint8_t* bytes = nullptr;
++    ~Plane() {
++        const D3D12_RANGE written{0,0};
++        if (bytes) resource->Unmap(0, &written);
++    }
++    void init(ID3D12Device* device, ID3D12Resource* tex) {
++        const auto desc = tex->GetDesc();
++        UINT64 needed = 0;
++        device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &needed);
++        if (!needed || needed > 128ull*1024*1024 || footprint.Offset != 0) throw std::runtime_error("invalid footprint");
++        // A width like 3000 normally pads every row. Where the driver explicitly supports
++        // unrestricted texture-to-buffer pitch, let the copy engine pack it once for Hydra.
++        D3D12_FEATURE_DATA_D3D12_OPTIONS13 caps{};
++        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, &caps, sizeof caps)) &&
++            caps.UnrestrictedBufferTextureCopyPitchSupported) {
++            const bool depth = desc.Format==DXGI_FORMAT_R32_TYPELESS || desc.Format==DXGI_FORMAT_R32_FLOAT;
++            footprint.Footprint.RowPitch = static_cast<UINT>(desc.Width) * (depth ? 4u : 8u);
++            needed = UINT64(footprint.Footprint.RowPitch)*desc.Height;
++        }
++        D3D12_HEAP_PROPERTIES heap{};
++        heap.Type = D3D12_HEAP_TYPE_READBACK;
++        heap.CreationNodeMask = heap.VisibleNodeMask = 1;
++        D3D12_RESOURCE_DESC buffer{};
++        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++        buffer.Width = needed;
++        buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
++        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
++                                            nullptr, IID_PPV_ARGS(&resource)), "allocate readback");
++        // Persistent CPU mapping. Memory is only exposed after the release fence has passed the copy.
++        void* mapping = nullptr;
++        check(resource->Map(0, nullptr, &mapping), "map readback");
++        bytes = static_cast<uint8_t*>(mapping);
++    }
++};
++struct Batch {
++    Plane plane[2];
++    ComPtr<ID3D12CommandAllocator> allocator;
++    ComPtr<ID3D12GraphicsCommandList> list;
++};
++} // namespace
++
++struct Transfer::Impl {
++    ComPtr<ID3D12Device> device;
++    ComPtr<ID3D12CommandQueue> queue;
++    ComPtr<ID3D12Fence> ready, released;
++    ComPtr<ID3D12Resource> tex[HDUE_GPU_SLOTS][2];
++    std::shared_ptr<Batch> pool[3], pending;
++    uint64_t ring = 0, lastId = 0, generation = 0;
++    uint32_t width = 0, height = 0, count = 0;
++    Clock::time_point queued;
++    char reason[256]{};
++    bool safeToFree() const { return !pending || released->GetCompletedValue()>=lastId; }
++    static void retire(std::unique_ptr<Impl> stuck={}) {
++        // A teardown can race the GPU. Reclaim delayed queues on the next open or close,
++        // without destroying resources on a driver thread or blocking a new camera.
++        static std::mutex guard;
++        static std::vector<std::unique_ptr<Impl>> deferred;
++        std::lock_guard lock(guard);
++        deferred.erase(std::remove_if(deferred.begin(),deferred.end(),
++                       [](const auto& x){return x->safeToFree();}), deferred.end());
++        if (stuck && !stuck->safeToFree()) deferred.push_back(std::move(stuck));
++    }
++    void connect(const HdueGpuFrame& f) {
++        LUID luid{};
++        std::memcpy(&luid, f.adapter_luid, sizeof(luid));
++        if (!device) {
++            ComPtr<IDXGIFactory4> factory;
++            ComPtr<IDXGIAdapter1> adapter;
++            check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "DXGI");
++            check(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)), "Unreal adapter");
++            check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "D3D12 device");
++            D3D12_COMMAND_QUEUE_DESC desc{};
++            desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
++            check(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)), "copy queue");
++        }
++        const LUID actual = device->GetAdapterLuid();
++        if (std::memcmp(&luid,&actual,sizeof luid)) throw std::runtime_error("adapter changed");
++        // connect only when there is no outstanding GPU work. Host maps may still own old batches.
++        for (auto& batch : pool) batch.reset();
++        for (auto& channels : tex) for (auto& t : channels) t.Reset();
++        ready.Reset();
++        released.Reset();
++        check(device->OpenSharedHandle(reinterpret_cast<HANDLE>(f.release_fence), IID_PPV_ARGS(&released)), "release fence");
++        check(device->OpenSharedHandle(reinterpret_cast<HANDLE>(f.ready_fence), IID_PPV_ARGS(&ready)), "ready fence");
++        width = f.width;
++        height = f.height;
++        count = f.has_depth ? 2u : 1u;
++        for (uint32_t i=0; i<HDUE_GPU_SLOTS; ++i) for (uint32_t c=0; c<count; ++c) {
++            auto handle = reinterpret_cast<HANDLE>(c ? f.depth[i] : f.color[i]);
++            check(device->OpenSharedHandle(handle, IID_PPV_ARGS(&tex[i][c])), "shared texture");
++            const auto desc = tex[i][c]->GetDesc();
++            const auto fmt = desc.Format;
++            const bool formatOK = c ? (fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R32_TYPELESS)
++                                    : (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS);
++            if (!formatOK || desc.Width != width || desc.Height != height || desc.SampleDesc.Count != 1 ||
++                desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.MipLevels != 1 || desc.DepthOrArraySize != 1)
++                throw std::runtime_error("unexpected texture format or size");
++            if (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
++                throw std::runtime_error("shared texture lacks simultaneous access");
++        }
++        ring = f.ring;
++    }
++    void submit(const HdueGpuFrame& f) {
++        if (!f.ring || !f.frame_id || f.slot >= HDUE_GPU_SLOTS || !f.width || !f.height ||
++            f.width > 4096 || f.height > 4096 || uint64_t(f.width)*f.height > 9437184)
++            throw std::runtime_error("outside shared transfer limits");
++        if (ring != f.ring) connect(f);
++        if (width != f.width || height != f.height || (count==2) != bool(f.has_depth))
++            throw std::runtime_error("inconsistent ring");
++        std::shared_ptr<Batch> use;
++        for (auto& b : pool) {
++            if (b && b.use_count()!=1) continue;
++            if (!b) {
++                b = std::make_shared<Batch>();
++                for (uint32_t c=0; c<count; ++c) b->plane[c].init(device.Get(),tex[f.slot][c].Get());
++                check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&b->allocator)), "allocator");
++                check(device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_COPY,b->allocator.Get(),nullptr,
++                                                IID_PPV_ARGS(&b->list)), "copy list");
++            } else {
++                check(b->allocator->Reset(), "reset allocator");
++                check(b->list->Reset(b->allocator.Get(),nullptr), "reset copy list");
++            }
++            use=b;
++            break;
++        }
++        if (!use) throw std::runtime_error("all readback buffers pinned");
++        for (uint32_t c=0; c<count; ++c) {
++            D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
++            src.pResource = tex[f.slot][c].Get();
++            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++            dst.pResource = use->plane[c].resource.Get();
++            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++            dst.PlacedFootprint = use->plane[c].footprint;
++            // Simultaneous-access textures decay to COMMON. The copy queue implicitly promotes to COPY_SOURCE.
++            use->list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
++        }
++        check(use->list->Close(), "close copy list");
++        queued = Clock::now();
++        check(queue->Wait(ready.Get(), f.frame_id), "queue wait");
++        ID3D12CommandList* commands[] = {use->list.Get()};
++        pending = use;
++        lastId = f.frame_id;
++        generation = f.generation;
++        queue->ExecuteCommandLists(1,commands);
++        check(queue->Signal(released.Get(),lastId), "queue release");
++    }
++    void tick(const HdueApi& api, HdueSession session, const HdueFrameInfo* offer, View& out) {
++        if (pending) {
++            const auto done = released->GetCompletedValue();
++            if (done == UINT64_MAX) throw std::runtime_error("copy device lost");
++            const double age = std::chrono::duration<double,std::milli>(Clock::now()-queued).count();
++            if (done < lastId) {
++                if (age>2500) throw std::runtime_error("shared fence timeout");
++                return;
++            }
++            out.width=width; out.height=height; out.generation=generation; out.id=lastId; out.ageMs=age;
++            for (uint32_t c=0; c<count; ++c) {
++                out.pitch[c]=pending->plane[c].footprint.Footprint.RowPitch;
++                out.data[c]=std::shared_ptr<uint8_t>(pending,pending->plane[c].bytes);
++            }
++            pending.reset();
++        }
++        if (!offer || offer->frame_id == lastId || offer->converged) return;
++        // A renderer may retain an older Map across redraws. Skip acquisition while every
++        // allocation is held by a view; never overwrite pinned data or block the UI.
++        bool available=false;
++        for (auto& slot : pool) if (!slot || slot.use_count()==1) available=true;
++        if (!available) return;
++        Handles h;
++        h.frame.ring=ring;
++        const auto r=api.acquire_gpu_frame(session,&h.frame);
++        if (r == HDUE_PENDING) return;
++        if (r != HDUE_OK) throw std::runtime_error("acquisition failed");
++        // Poll and acquire can straddle a render. Always return ownership of the actual acquired slot.
++        if (h.frame.ring==ring && h.frame.frame_id==lastId) return;
++        submit(h.frame);
++    }
++};
++Transfer::Transfer() : impl_(std::make_unique<Impl>()) { Impl::retire(); }
++Transfer::~Transfer() {
++    Impl::retire(std::move(impl_));
++}
++bool Transfer::step(const HdueApi& api,HdueSession session,const HdueFrameInfo* offer,View& out) {
++    out={};
++    try { impl_->tick(api,session,offer,out); return true; }
++    catch (const std::exception& e) {
++        std::snprintf(impl_->reason,sizeof impl_->reason,"%s",e.what());
++        return false;
++    }
++}
++const char* Transfer::error() const { return impl_->reason; }
++}
+--- /dev/null
++++ b/src/hydra/viewport_transfer.h
+@@ -0,0 +1,22 @@
++// Intermediate frames only. The backend remains responsible for the final converged CPU image.
++#pragma once
++#include "hdue/bridge.h"
++#include <memory>
++namespace ra041 {
++struct View {
++    uint32_t width = 0, height = 0, pitch[2]{};
++    uint64_t id = 0, generation = 0;
++    double ageMs = 0;
++    std::shared_ptr<uint8_t> data[2];
++};
++class Transfer {
++    struct Impl;
++    std::unique_ptr<Impl> impl_;
++public:
++    Transfer();
++    ~Transfer();
++    // Retire one completed transfer and optionally queue the newest offered frame. No wait on the host thread.
++    bool step(const HdueApi& api, HdueSession session, const HdueFrameInfo* offer, View& ready);
++    const char* error() const;
++};
++}
+--- a/src/hydra/render_buffer.cpp
++++ b/src/hydra/render_buffer.cpp
+@@ -4,6 +4,11 @@
+ #include "pxr/base/tf/diagnostic.h"
+ #include <algorithm>
+ #include <cstring>
++#include <cstdlib>
++#include <cmath>
++#include <limits>
++#include <intrin.h>
++#include <immintrin.h>
+ PXR_NAMESPACE_OPEN_SCOPE
+ namespace {
+ std::mutex liveMutex;
+@@ -33,6 +38,19 @@
+         return false;
+     }
+     allocationError_.clear();
++    // Retain a snapshot only within this live beauty buffer. No cross-view or cross-scene cache.
++    const unsigned oldW=width_, oldH=height_;
++    const unsigned newW=dimensions[0], newH=dimensions[1];
++    const auto oldPixels=pixels_;
++    const auto oldShared=shared_;
++    const auto* previous=oldShared ? oldShared.get() :
++        (oldPixels && !oldPixels->empty() ? oldPixels->data() : nullptr);
++    static const bool hold = TfGetenvBool("UIH_HOLD_FRAME", false);
++    const bool keep=hold && previous && oldW && oldH && format_==format &&
++        (format==HdFormatFloat32Vec4 || format==HdFormatFloat16Vec4 || format==HdFormatFloat32Vec3) &&
++        (oldW!=newW || oldH!=newH) && newW<=4096 && newH<=4096 && uint64_t(newW)*newH<=9437184 &&
++        std::abs(double(oldW)*newH/(double(newW)*oldH)-1.)<0.005;
++    shared_.reset();
+     width_ = dimensions[0];
+     height_ = dimensions[1];
+     format_ = format;
+@@ -41,6 +59,21 @@
+     multiSampled_ = multi;
+     pixels_ =
+         std::make_shared<std::vector<uint8_t>>(size_t(width_) * height_ * HdDataSizeOfFormat(format_), uint8_t(0));
++    if (keep) {
++        // Only a placeholder until a real frame arrives. Do not reuse depth, IDs or convergence.
++        auto* out=pixels_->data();
++        const size_t pixel=HdDataSizeOfFormat(format);
++        std::vector<size_t> xs(newW);
++        for(size_t x=0;x<newW;++x) xs[x]=std::min<size_t>(oldW-1,(2*x+1)*oldW/(2*newW))*pixel;
++        WorkParallelForN(newH,[&](size_t start,size_t end) {
++            for(size_t y=start;y<end;++y) {
++                const size_t from=(2*y+1)*oldH/(2*newH);
++                const auto* row=previous+from*oldW*pixel;
++                auto* dst=out+y*newW*pixel;
++                for(size_t x=0;x<newW;++x) std::memcpy(dst+x*pixel,row+xs[x],pixel);
++            }
++        });
++    }
+     converged_ = false;
+     return true;
+ }
+@@ -54,15 +87,21 @@
+ }
+ void* HdUERenderBuffer::Map() {
+     std::lock_guard lock(mutex_);
+-    if ((!pixels_ || pixels_->empty()) && !maps_) return nullptr;
++    if (!shared_ && (!pixels_ || pixels_->empty()) && !maps_) return nullptr;
+     // Pin the immutable published allocation. A newer frame replaces pixels_
+     // without copying this image or invalidating any active Map pointers.
+-    if (maps_++ == 0) pinned_ = pixels_;
+-    return pinned_->data();
++    if (maps_++ == 0) {
++        mappedShared_ = shared_;
++        if (!mappedShared_) pinned_ = pixels_;
++    }
++    return mappedShared_ ? mappedShared_.get() : pinned_->data();
+ }
+ void HdUERenderBuffer::Unmap() {
+     std::lock_guard lock(mutex_);
+-    if (maps_ && --maps_ == 0) pinned_.reset();
++    if (maps_ && --maps_ == 0) {
++        mappedShared_.reset();
++        pinned_.reset();
++    }
+ }
+ bool HdUERenderBuffer::IsMapped() const {
+     std::lock_guard lock(mutex_);
+@@ -86,12 +125,46 @@
+ }
+ void HdUERenderBuffer::_Deallocate() {
+     std::lock_guard lock(mutex_);
++    shared_.reset();
++    for (auto& b : converted_) b.reset();
+     pixels_.reset();
+     if (!maps_) pinned_.reset();
+     width_ = height_ = 0;
+     converged_ = false;
+ }
+-void HdUERenderBuffer::publish(const HdueFrameInfo& frame, std::vector<float> pixels, size_t sourceChannels) {
++// RAhdUE 0.4.0. Only select F16C when Windows preserves the AVX register state.
++// Keep GfHalf for exceptional values, where NaN payloads and overflow behaviour matter.
++bool HdUERenderBuffer::supportsHalfTransfer() {
++    static const bool supported = [] {
++        int regs[4]{};
++        __cpuid(regs, 1);
++        constexpr int mask = (1 << 27) | (1 << 28) | (1 << 29);
++        return (regs[2] & mask) == mask && (_xgetbv(0) & 6) == 6;
++    }();
++    return supported;
++}
++static __declspec(noinline) size_t packRow(const float* src, uint8_t* dst, size_t count) {
++    const auto limit = _mm256_set1_ps(65504.f);
++    const auto sign = _mm256_set1_ps(-0.f);
++    size_t i = 0;
++    for (; i + 8 <= count; i += 8) {
++        const auto x = _mm256_loadu_ps(src + i);
++        const auto magnitude = _mm256_andnot_ps(sign, x);
++        if (_mm256_movemask_ps(_mm256_cmp_ps(magnitude, limit, _CMP_NLE_UQ))) {
++            for (size_t j = i; j < i + 8; ++j) reinterpret_cast<GfHalf*>(dst)[j] = GfHalf(src[j]);
++        } else {
++            const auto packed = _mm256_cvtps_ph(x, _MM_FROUND_TO_NEAREST_INT);
++            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 2 * i), packed);
++        }
++    }
++    _mm256_zeroupper();
++    return i;
++}
++void HdUERenderBuffer::recycleScratch(std::vector<float>&& data) {
++    std::lock_guard lock(mutex_);
++    if (spare_.empty()) spare_ = std::move(data);
++}
++void HdUERenderBuffer::publish(const HdueFrameInfo& frame, std::vector<float> pixels, size_t sourceChannels, bool fastTransfer, double depthUnits) {
+     // The conversion runs without the lock: the host's UI thread asks this buffer for its size and image every redraw.
+     uint32_t width, height;
+     HdFormat format;
+@@ -129,25 +202,140 @@
+     out.resize(size_t(width) * height * bytes);
+     // UE's C ABI is top-down; Hydra/Hdx CPU AOVs use a lower-left origin. Flip while encoding, one pass.
+     const bool half = HdGetComponentFormat(format) == HdFormatFloat16;
++    const bool packed = half && fastTransfer && supportsHalfTransfer();
+     const size_t row = size_t(width) * channels;
+     WorkParallelForN(height, [&](size_t begin, size_t end) {
+         for (size_t y = begin; y < end; ++y) {
+             const float* source = pixels.data() + y * row;
+             uint8_t* target = out.data() + (height - 1 - y) * row * (bytes / channels);
+-            if (half)
+-                for (size_t i = 0; i < row; ++i) reinterpret_cast<GfHalf*>(target)[i] = GfHalf(source[i]);
+-            else
++            if (half) {
++                const size_t first = packed ? packRow(source, target, row) : 0;
++                for (size_t i = first; i < row; ++i) reinterpret_cast<GfHalf*>(target)[i] = GfHalf(source[i]);
++            } else if (depthUnits > 0 && format == HdFormatFloat32) {
++                // Fused conversion and bottom-up write. Preserve scalar double division and the far sentinel.
++                auto* z = reinterpret_cast<float*>(target);
++                for (size_t i = 0; i < row; ++i) {
++                    const float v = source[i];
++                    z[i] = v > 0 && std::isfinite(v) ? float(v / depthUnits) : std::numeric_limits<float>::max();
++                }
++            } else
+                 std::memcpy(target, source, row * sizeof(float));
+         }
+     });
+     std::lock_guard lock(mutex_);
+     if (width_ != width || height_ != height || format_ != format) return;  // reallocated meanwhile: stale frame
++    shared_.reset();
+     sizeWarned_ = false;
+     if (pixels_ && pixels_.use_count() == 1) spareBytes_.swap(*pixels_);
+     pixels_ = std::make_shared<std::vector<uint8_t>>(std::move(out));
+     if (spareWanted_) spare_ = std::move(pixels);
+     converged_ = frame.converged != 0;
+ }
++// RA 0.4.1 compatibility path. Keep the native bottom-up layout, expand the shared
++// half data once and use the same OCIO processor as the final beauty.
++static __declspec(noinline) size_t expandHalfRow(const uint8_t* in, float* out, size_t count) {
++    size_t i=0;
++    for (;i+8<=count;i+=8) {
++        auto v=_mm_loadu_si128(reinterpret_cast<const __m128i*>(in+2*i));
++        _mm256_storeu_ps(out+i,_mm256_cvtph_ps(v));
++    }
++    _mm256_zeroupper();
++    return i;
++}
++bool HdUERenderBuffer::presentConverted(uint32_t w, uint32_t h, std::shared_ptr<uint8_t> data,
++                                        uint32_t pitch, void (*convert)(std::vector<float>&), void (*block)(float*, size_t)) {
++    if (!data || !w || !h || pitch<size_t(w)*8 || !convert) return false;
++    HdFormat fmt;
++    std::shared_ptr<std::vector<float>> use;
++    {
++        std::lock_guard lock(mutex_);
++        if (w!=width_ || h!=height_) return false;
++        fmt=format_;
++        if (fmt!=HdFormatFloat32Vec4 && fmt!=HdFormatFloat32Vec3 && fmt!=HdFormatFloat16Vec4) return false;
++        for (auto& slot:converted_) {
++            if (!slot) slot=std::make_shared<std::vector<float>>();
++            if (slot.use_count()==1) {use=slot; break;}
++        }
++    }
++    if (!use) return false;
++    const size_t row=size_t(w)*4;
++    use->resize(row*h);
++    const bool simd=supportsHalfTransfer();
++    // Process ~256 KiB of RGBA at once. Finish OCIO while each stripe is cache-hot.
++    const size_t rows = block ? std::max<size_t>(1, 16384 / row) : 1;
++    WorkParallelForN((h + rows - 1)/rows,[&](size_t begin,size_t finish) {
++      for (size_t tile=begin; tile<finish; ++tile) {
++        const size_t first=tile*rows, end=std::min<size_t>(h,first+rows);
++        for (size_t y=first;y<end;++y) {
++            const auto* src=data.get()+y*pitch;
++            auto* dst=use->data()+y*row;
++            size_t i=simd?expandHalfRow(src,dst,row):0;
++            for (;i<row;++i) {
++                GfHalf half;
++                std::memcpy(&half,src+2*i,2);
++                dst[i]=float(half);
++            }
++        }
++        if (block) block(use->data()+first*row, (end-first)*w);
++      }
++    });
++    if (!block) convert(*use);
++    if (fmt!=HdFormatFloat32Vec4) {
++        // Compress in place within each row first. Compact in row order so rows cannot overlap.
++        const size_t bytes=fmt==HdFormatFloat32Vec3?size_t(w)*12:size_t(w)*8;
++        WorkParallelForN(h,[&](size_t first,size_t end){
++            for(size_t y=first;y<end;++y) {
++                float* line=use->data()+y*row;
++                if (fmt==HdFormatFloat32Vec3) {
++                    for(size_t x=1;x<w;++x) std::memmove(line+3*x,line+4*x,3*sizeof(float));
++                } else {
++                    auto* dst=reinterpret_cast<uint8_t*>(line);
++                    size_t i=simd?packRow(line,dst,row):0;
++                    for(;i<row;++i) {
++                        GfHalf half(line[i]);
++                        std::memcpy(dst+2*i,&half,2);
++                    }
++                }
++            }
++        });
++        auto* bytesOut=reinterpret_cast<uint8_t*>(use->data());
++        for(size_t y=1;y<h;++y) std::memmove(bytesOut+y*bytes,bytesOut+y*row*sizeof(float),bytes);
++    }
++    std::lock_guard lock(mutex_);
++    if (w!=width_ || h!=height_ || fmt!=format_) return false;
++    shared_=std::shared_ptr<uint8_t>(use,reinterpret_cast<uint8_t*>(use->data()));
++    converged_=false;
++    return true;
++}
++// GPU output is bottom-up RGBA16F or linear R32F. No conversion, flip or per-pixel edits here.
++bool HdUERenderBuffer::presentShared(uint32_t width, uint32_t height, HdFormat expected,
++                                     std::shared_ptr<uint8_t> data, uint32_t pitch) {
++    if (!data || !width || !height || (expected != HdFormatFloat16Vec4 && expected != HdFormatFloat32)) return false;
++    const size_t row = size_t(width) * HdDataSizeOfFormat(expected);
++    if (pitch < row) return false;
++    std::unique_lock lock(mutex_);
++    if (width_ != width || height_ != height || format_ != expected) return false;
++    if (pitch == row) {
++        shared_ = std::move(data);
++    } else {
++        // D3D12 pads some widths (e.g. 3000). Repack only valid bytes, never expose padding to Hydra.
++        std::vector<uint8_t> out;
++        out.swap(spareBytes_);
++        lock.unlock();
++        out.resize(row * height);
++        WorkParallelForN(height, [&](size_t first, size_t end) {
++            for (size_t y = first; y < end; ++y)
++                std::memcpy(out.data() + y * row, data.get() + y * pitch, row);
++        });
++        lock.lock();
++        if (width_ != width || height_ != height || format_ != expected) return false;
++        if (pixels_ && pixels_.use_count() == 1) spareBytes_.swap(*pixels_);
++        pixels_ = std::make_shared<std::vector<uint8_t>>(std::move(out));
++        shared_.reset();
++    }
++    converged_ = false;
++    return true;
++}
+ std::vector<float> HdUERenderBuffer::takeSpare(size_t size) {
+     std::vector<float> spare;
+     {
+--- /dev/null
++++ b/tests/viewport_transfer.cpp
+@@ -0,0 +1,173 @@
++#include "viewport_transfer.h"
++#include "delegate.h"
++PXR_NAMESPACE_USING_DIRECTIVE
++#include <windows.h>
++#include <d3d12.h>
++#include <dxgi1_4.h>
++#include <wrl/client.h>
++#include <iostream>
++#include <algorithm>
++#include <vector>
++#include <chrono>
++#include <thread>
++#include <cstring>
++#include <stdexcept>
++
++using Microsoft::WRL::ComPtr;
++using Clock=std::chrono::steady_clock;
++void require(bool ok,const char* msg) { if (!ok) throw std::runtime_error(msg); }
++void ck(HRESULT hr) { if (FAILED(hr)) { std::cerr<<"HRESULT "<<std::hex<<hr<<std::dec<<"\n";throw std::runtime_error("D3D12 call failed"); } }
++struct Producer {
++    ComPtr<ID3D12Device> device;
++    ComPtr<ID3D12Fence> ready,release;
++    ComPtr<ID3D12Resource> tex[HDUE_GPU_SLOTS][2];
++    uint32_t w,h,n; uint64_t ring, id=0;
++    uint64_t share(ID3D12DeviceChild* obj) {
++        HANDLE hnd=nullptr;
++        ck(device->CreateSharedHandle(obj,nullptr,GENERIC_ALL,nullptr,&hnd));
++        return reinterpret_cast<uint64_t>(hnd);
++    }
++    static uint8_t pattern(unsigned y,unsigned c,unsigned slot) {return uint8_t((y*13+47*c+29*slot+3)%251);}
++    void fill() {
++        ck(device->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&ready)));
++        ck(device->CreateFence(0,D3D12_FENCE_FLAG_SHARED,IID_PPV_ARGS(&release)));
++        ComPtr<ID3D12CommandQueue> queue;
++        D3D12_COMMAND_QUEUE_DESC q{};q.Type=D3D12_COMMAND_LIST_TYPE_COPY;
++        ck(device->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)));
++        ComPtr<ID3D12CommandAllocator> alloc;
++        ComPtr<ID3D12GraphicsCommandList> list;
++        ck(device->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&alloc)));
++        ck(device->CreateCommandList(0,q.Type,alloc.Get(),nullptr,IID_PPV_ARGS(&list)));
++        std::vector<ComPtr<ID3D12Resource>> uploads;
++        for (unsigned slot=0;slot<HDUE_GPU_SLOTS;++slot) for(unsigned c=0;c<n;++c) {
++            D3D12_RESOURCE_DESC t{};
++            t.Width=w; t.Height=h; t.DepthOrArraySize=t.MipLevels=t.SampleDesc.Count=1;
++            t.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++            t.Format=c?DXGI_FORMAT_R32_FLOAT:DXGI_FORMAT_R16G16B16A16_FLOAT;
++            t.Flags=D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++            D3D12_HEAP_PROPERTIES heap{};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
++            ck(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_SHARED,&t,D3D12_RESOURCE_STATE_COMMON,nullptr,
++                                                IID_PPV_ARGS(&tex[slot][c])));
++            D3D12_TEXTURE_COPY_LOCATION src{},dst{};
++            src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++            dst.pResource=tex[slot][c].Get();
++            UINT64 bytes=0;
++            device->GetCopyableFootprints(&t,0,1,0,&src.PlacedFootprint,nullptr,nullptr,&bytes);
++            D3D12_RESOURCE_DESC buf{};
++            buf.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; buf.Width=bytes; buf.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++            buf.Height=buf.DepthOrArraySize=buf.MipLevels=buf.SampleDesc.Count=1;
++            heap.Type=D3D12_HEAP_TYPE_UPLOAD;
++            ComPtr<ID3D12Resource> up;
++            ck(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buf,D3D12_RESOURCE_STATE_GENERIC_READ,
++                                               nullptr,IID_PPV_ARGS(&up)));
++            void* mapped=nullptr;
++            ck(up->Map(0,nullptr,&mapped));
++            for(unsigned y=0;y<h;++y)
++                std::memset(static_cast<uint8_t*>(mapped)+size_t(y)*src.PlacedFootprint.Footprint.RowPitch,
++                            pattern(y,c,slot),w*(c?4:8));
++            up->Unmap(0,nullptr);
++            src.pResource=up.Get();
++            list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
++            uploads.push_back(up);
++        }
++        ck(list->Close());
++        ID3D12CommandList* cmds[]={list.Get()};
++        queue->ExecuteCommandLists(1,cmds);
++        ck(queue->Signal(ready.Get(),1));
++        ck(ready->SetEventOnCompletion(1,nullptr));
++    }
++};
++Producer* active;
++HdueResult HDUE_CALL acquire(HdueSession, HdueGpuFrame* f) {
++    auto& p=*active;
++    if (p.ring!=f->ring) {
++        for(unsigned i=0;i<HDUE_GPU_SLOTS;++i) {
++            f->color[i]=p.share(p.tex[i][0].Get());
++            if (p.n==2) f->depth[i]=p.share(p.tex[i][1].Get());
++        }
++        f->ready_fence=p.share(p.ready.Get()); f->release_fence=p.share(p.release.Get());
++    }
++    const auto luid=p.device->GetAdapterLuid();
++    std::memcpy(f->adapter_luid,&luid,sizeof luid);
++    f->width=p.w;f->height=p.h;f->slot=p.id%HDUE_GPU_SLOTS;f->has_depth=p.n-1;
++    f->ring=p.ring;f->frame_id=p.id;f->generation=p.id+10;
++    return HDUE_OK;
++}
++int main() try {
++    ComPtr<IDXGIFactory4> factory;
++    ck(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
++    ComPtr<IDXGIAdapter1> adapter;
++    DXGI_ADAPTER_DESC1 desc{};
++    for (UINT i=0;factory->EnumAdapters1(i,&adapter)==S_OK;++i) {
++        ck(adapter->GetDesc1(&desc));
++        if (desc.VendorId==0x10de) break;
++        adapter.Reset();
++    }
++    require(adapter.Get()!=nullptr,"NVIDIA adapter unavailable");
++    std::wcout<<desc.Description<<std::endl;
++    ComPtr<ID3D12Device> device;
++    ck(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&device)));
++    HdueApi api{};api.acquire_gpu_frame=&acquire;
++    ra041::Transfer bridge;
++    uint64_t sequence=1;
++    for (const auto dims : {std::vector<unsigned>{67,19,1},{1280,1280,2},{3000,3000,2},{3840,2160,2},{4096,2160,2},{61,37,1}}) {
++        Producer p{};p.device=device;p.w=dims[0];p.h=dims[1];p.n=dims[2];p.ring=sequence;
++        active=&p;p.fill();
++        std::vector<double> times,handoffs,totals;
++        HdUERenderBuffer beauty(SdfPath("/beauty")), z(SdfPath("/depth"));
++        const GfVec3i size(p.w,p.h,1);
++        require(beauty.Allocate(size,HdFormatFloat16Vec4,false),"beauty allocation");
++        if (p.n==2) require(z.Allocate(size,HdFormatFloat32,false),"depth allocation");
++        ra041::View pinned;
++        for(int i=0;i<24;++i) {
++            p.id=++sequence;
++            HdueFrameInfo offer{};offer.frame_id=p.id;
++            ra041::View v;
++            if(i!=0) ck(p.ready->Signal(p.id));
++            if (!bridge.step(api,1,&offer,v)) throw std::runtime_error(bridge.error());
++            require(!v.id,"queued data visible before fence");
++            if(!i) {
++                require(bridge.step(api,1,&offer,v)&&!v.id,"read before ready");
++                ck(p.ready->Signal(p.id));
++            }
++            while(!v.id) {
++                if(!bridge.step(api,1,nullptr,v)) throw std::runtime_error(bridge.error());
++                std::this_thread::yield();
++            }
++            require(p.release->GetCompletedValue()==p.id && v.id==p.id && v.generation==p.id+10,"bad fence or generation");
++            require(v.width==p.w && v.height==p.h && bool(v.data[1])==bool(p.n-1),"resize or depth mismatch");
++            const auto start=Clock::now();
++            if (p.n==2) require(z.presentShared(p.w,p.h,HdFormatFloat32,v.data[1],v.pitch[1]),"depth publication");
++            require(beauty.presentShared(p.w,p.h,HdFormatFloat16Vec4,v.data[0],v.pitch[0]),"colour publication");
++            for(unsigned c=0;c<p.n;++c) {
++                auto& target=c?z:beauty;
++                const unsigned bytes=p.w*(c?4:8);
++                auto* map=static_cast<const uint8_t*>(target.Map());
++                require(map && map[0]==Producer::pattern(0,c,p.id%HDUE_GPU_SLOTS) &&
++                    map[size_t(bytes)*p.h-1]==Producer::pattern(p.h-1,c,p.id%HDUE_GPU_SLOTS),"published data incorrect");
++                if (v.pitch[c]==bytes) require(map==v.data[c].get(),"extra copy");
++                target.Unmap();
++            }
++            const double cpu=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
++            if(i>=4) {times.push_back(v.ageMs);handoffs.push_back(cpu);totals.push_back(v.ageMs+cpu);}
++            for(unsigned c=0;c<p.n;++c) {
++                const unsigned bytes=p.w*(c?4:8);
++                require(v.pitch[c]>=bytes,"short stride");
++                for (unsigned y=0;y<p.h;y+=(i<3?1:127)) {
++                    auto* row = v.data[c].get()+size_t(y)*v.pitch[c];
++                    auto expected=Producer::pattern(y,c,p.id%HDUE_GPU_SLOTS);
++                    require(row[0]==expected && row[bytes-1]==expected,"pixel mismatch");
++                }
++            }
++            if(i==0) pinned=v;
++            require(pinned.data[0].get()[0]==Producer::pattern(0,0,pinned.id%HDUE_GPU_SLOTS),"mapped frame overwritten");
++        }
++        std::sort(times.begin(),times.end());
++        std::sort(handoffs.begin(),handoffs.end());
++        std::sort(totals.begin(),totals.end());
++        std::cout<<p.w<<"x"<<p.h<<" channels="<<p.n<<" pitch="<<pinned.pitch[0]<<"/"<<pinned.pitch[1]
++                 <<" copy median ms="<<times[10]<<" handoff median="<<handoffs[10]<<" total median="<<totals[10]<<" total p90="<<totals[17]<<std::endl;
++    }
++    std::cout<<"PASS: 144 frames, ready and release fences, pinned reads, resize and depth changes"<<std::endl;
++    return 0;
++} catch(const std::exception& e) {std::cerr<<e.what()<<std::endl;return 1;}
+--- a/tests/render_buffer.cpp
++++ b/tests/render_buffer.cpp
+@@ -2,7 +2,12 @@
+ #include "delegate.h"
+ #include "depth.h"
+ #include <iostream>
++#include <cmath>
++#include <algorithm>
++#include <limits>
++#include <cstring>
+ #include <atomic>
++#include "pxr/base/work/loops.h"
+ #include <chrono>
+ #include <iomanip>
+ #include <string_view>
+@@ -15,6 +20,149 @@
+ }  // namespace
+ int main(int argc, char** argv) {
+     try {
++        _putenv_s("UIH_HOLD_FRAME","1");
++        {
++            HdUERenderBuffer img(SdfPath("/hold"));
++            HdueFrameInfo f{};f.width=2;f.height=2;f.converged=1;
++            check(img.Allocate(GfVec3i(2,2,1),HdFormatFloat32Vec4,false),"allocate hold");
++            img.publish(f,{1,0,0,1, 2,0,0,1, 3,0,0,1, 4,0,0,1},4);
++            check(img.Allocate(GfVec3i(4,4,1),HdFormatFloat32Vec4,false),"resize");
++            auto ptr=static_cast<float*>(img.Map());
++            check(ptr[0]==3 && ptr[12]==4 && ptr[48]==1 && ptr[60]==2 && !img.IsConverged(),"placeholder orientation");
++            img.Unmap();
++            check(img.Allocate(GfVec3i(2,2,1),HdFormatFloat32Vec4,false),"reduce");
++            ptr=static_cast<float*>(img.Map());
++            check(ptr[0]==3&&ptr[12]==2,"reduce frame");
++            img.Unmap();
++            img.publish(f,std::vector<float>(16,0.75f),4);
++            check(static_cast<float*>(img.Map())[0]==0.75f && img.IsConverged(),"replace hold");
++            img.Unmap();
++            check(img.Allocate(GfVec3i(2,4,1),HdFormatFloat32Vec4,false),"change aspect");
++            check(static_cast<float*>(img.Map())[0]==0,"different aspect must clear");
++            img.Unmap();
++            std::cerr<<"PASS resize hold and replacement\n";
++        }
++        std::cerr << "RAhdUE F16C=" << HdUERenderBuffer::supportsHalfTransfer() << "\n";
++        {
++            HdUERenderBuffer ref(SdfPath("/ref")), fast(SdfPath("/fast"));
++            for (auto fmt : {HdFormatFloat16Vec4, HdFormatFloat32}) {
++                const bool depth = fmt == HdFormatFloat32;
++                for (const auto dims : {GfVec3i(1, 3, 1), GfVec3i(13, 31, 1), GfVec3i(1280, 53, 1)}) {
++                    check(ref.Allocate(dims, fmt, false) && fast.Allocate(dims, fmt, false), "allocate");
++                    HdueFrameInfo info{};
++                    info.width = dims[0]; info.height = dims[1]; info.converged = 1;
++                    const size_t n = size_t(info.width) * info.height;
++                    std::vector<float> values(n * (depth ? 1 : 4));
++                    for (size_t i = 0; i < values.size(); ++i)
++                        values[i] = (float(int(i % 7919) - 3711) / 4096.f) * (i % 3 == 0 ? 0.00001f : 3.f);
++                    if (n > 20) {
++                        values[7] = -0.f; values[8] = std::numeric_limits<float>::infinity();
++                        values[9] = std::numeric_limits<float>::quiet_NaN(); values[14] = 65504.f;
++                    }
++                    auto expected = values;
++                    if (depth) for (auto& v : expected)
++                        v = v > 0 && std::isfinite(v) ? float(v / 100.0) : std::numeric_limits<float>::max();
++                    ref.publish(info, std::move(expected), depth ? 1 : 4);
++                    fast.publish(info, std::move(values), depth ? 1 : 4, true, depth ? 100.0 : 0.0);
++                    const auto a = ref.Map(), b = fast.Map();
++                    check(a && b && !std::memcmp(a,b,n*(depth ? 4 : 8)), "fast transfer mismatch");
++                    ref.Unmap(); fast.Unmap();
++                }
++            }
++        }
++        {
++            // A Map stays stable across direct, padded and final CPU publication.
++            HdUERenderBuffer shared(SdfPath("/shared"));
++            for (const auto format : {HdFormatFloat16Vec4,HdFormatFloat32}) {
++                constexpr uint32_t h=9;
++                const uint32_t w=3000;
++                const unsigned row=w*(format==HdFormatFloat16Vec4 ? 8 : 4);
++                check(shared.Allocate(GfVec3i(w,h,1),format,false),"shared allocation");
++                auto old=std::shared_ptr<uint8_t>(new uint8_t[h*row],std::default_delete<uint8_t[]>());
++                std::memset(old.get(),23,h*row);
++                check(shared.presentShared(w,h,format,old,row),"direct map");
++                auto pin=static_cast<const uint8_t*>(shared.Map());
++                check(pin==old.get(),"unexpected extra copy");
++                old.reset();
++                const uint32_t padded=(row+255u)&~255u;
++                auto strided=std::shared_ptr<uint8_t>(new uint8_t[h*padded],std::default_delete<uint8_t[]>());
++                for (uint32_t i=0;i<h;++i) std::memset(strided.get()+i*padded,i+1,row);
++                check(!shared.presentShared(w,h,format,strided,row-1),"invalid pitch");
++                check(shared.presentShared(w,h,format,strided,padded),"padded map");
++                check(shared.Map()==pin && pin[row*h-1]==23,"pin broken");
++                shared.Unmap(); shared.Unmap();
++                auto data=static_cast<const uint8_t*>(shared.Map());
++                for(uint32_t i=0;i<h;++i) check(data[(i+1)*row-1]==i+1,"row padding leaked");
++                HdueFrameInfo f{}; f.width=w; f.height=h; f.converged=1;
++                shared.publish(f,std::vector<float>(w*h*(format==HdFormatFloat16Vec4?4:1),0.f));
++                check(data[h*row-1]==h,"mapped bytes replaced");
++                shared.Unmap();
++                check(shared.IsConverged() && static_cast<const uint8_t*>(shared.Map())[h*row-1]==0,"CPU restore");
++                shared.Unmap();
++            }
++        }
++        {
++            HdUERenderBuffer color(SdfPath("/colorcompat"));
++            constexpr uint32_t w=31,h=7,pitch=256;
++            auto half=std::shared_ptr<uint8_t>(new uint8_t[pitch*h],std::default_delete<uint8_t[]>());
++            for(unsigned y=0;y<h;++y) for(unsigned x=0;x<4*w;++x) {
++                const GfHalf v(float(x+y*2)/32.f);
++                std::memcpy(half.get()+y*pitch+2*x,&v,2);
++            }
++            for(auto fmt:{HdFormatFloat32Vec4,HdFormatFloat32Vec3,HdFormatFloat16Vec4}) {
++                check(color.Allocate(GfVec3i(w,h,1),fmt,false),"compat alloc");
++                for(int k=0;k<6;++k) {
++                    check(color.presentConverted(w,h,half,pitch,[](std::vector<float>& px) {
++                        for(size_t i=0;i<px.size();i+=4) {px[i]*=2;px[i+1]+=0.5f;px[i+2]*=-1;}
++                    }, k%2 ? +[](float* px,size_t n) {
++                        for(size_t i=0;i<n*4;i+=4) {px[i]*=2;px[i+1]+=0.5f;px[i+2]*=-1;}
++                    } : nullptr),"compat convert");
++                    const auto* ptr=color.Map();
++                    const unsigned channels=fmt==HdFormatFloat32Vec3 ? 3:4;
++                    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x)for(unsigned c=0;c<channels;++c) {
++                        size_t index=(w*y+x)*channels+c;
++                        const float val=fmt==HdFormatFloat16Vec4 ? float(static_cast<const GfHalf*>(ptr)[index]):
++                                                                    static_cast<const float*>(ptr)[index];
++                        const float expected=float(4*x+c+y*2)/32.f;
++                        check(val==(c==0?expected*2:c==1?expected+.5f:c==2?-expected:expected),"compat pixel mismatch");
++                    }
++                    color.Unmap();
++                }
++            }
++            std::cerr<<"PASS: 18 converted RGBA32F, RGB32F and RGBA16F images with padded rows and alpha\n";
++        }
++        if (argc == 2 && std::string_view(argv[1]) == "--transfer") {
++            for (auto size : {GfVec3i(3000,3000,1), GfVec3i(3840,2160,1), GfVec3i(4000,4000,1)}) {
++                HdUERenderBuffer color(SdfPath("/color")), depth(SdfPath("/depth"));
++                check(color.Allocate(size,HdFormatFloat16Vec4,false) && depth.Allocate(size,HdFormatFloat32,false),"alloc");
++                HdueFrameInfo info{};
++                info.width=size[0]; info.height=size[1];
++                const size_t count = size_t(size[0])*size[1];
++                std::vector<double> times[2];
++                for (int i=0;i<26;++i) {
++                    const bool opt = i%2;
++                    auto rgba=color.takeSpare(count*4), z=depth.takeSpare(count);
++                    if (!i) {
++                        std::fill(rgba.begin(),rgba.end(),0.42f);
++                        std::fill(z.begin(),z.end(),317.2f);
++                    }
++                    const auto start=std::chrono::steady_clock::now();
++                    if (!opt) {
++                        WorkParallelForN(z.size(), [&](size_t begin, size_t end) {
++                            for (size_t j=begin;j<end;++j)
++                                z[j]=z[j]>0 && std::isfinite(z[j]) ? float(z[j]/100.0) : std::numeric_limits<float>::max();
++                        });
++                    }
++                    depth.publish(info,std::move(z),1,opt,opt?100.0:0);
++                    color.publish(info,std::move(rgba),4,opt);
++                    const auto end=std::chrono::steady_clock::now();
++                    if(i>=4)times[opt].push_back(std::chrono::duration<double,std::milli>(end-start).count());
++                }
++                for(auto& t:times)std::sort(t.begin(),t.end());
++                std::cout<<size[0]<<"x"<<size[1]<<" median publication ms legacy="<<times[0][5]<<" fast="<<times[1][5]<<"\n";
++            }
++            return 0;
++        }
+         if (argc == 2 && std::string_view(argv[1]) == "--benchmark") {
+             std::cout << "{\"map_cycles\":50,\"measurements\":[";
+             bool comma = false;
