@@ -97,6 +97,7 @@ def main():
     if not HDA.exists():
         run([str(ROOT/"make_settings.py")],build)
         (ROOT/"Generated"/HDA.name).replace(HDA)
+    run([str(ROOT/"brand_assets.py")],build)
     def verify():
         print("Checking a normal Houdini startup...",flush=True)
         out=run(["-c",CHECK],env)
@@ -118,6 +119,10 @@ assert plugin and Path(plugin.path).resolve()==root/'plugin/Release/hdUE_Houdini
 kind=hou.lopNodeTypeCategory().nodeTypes()['hdue::hduerendersettings::1.0']
 assert Path(kind.definition().libraryFilePath()).resolve()==root/'houdini/otls/hdue_rendersettings.hda'
 assert kind.description()=='Unreal IN Houdini Render Settings',kind.description()
+for k in hou.lopNodeTypeCategory().nodeTypes().values():
+    if k.name().startswith("hdue::") and k.definition() and Path(k.definition().libraryFilePath()).resolve().parent==root/"houdini/otls":
+        print(k.name(), k.description())
+        assert "hdUE" not in k.description()
 print('UIH_VERIFIED',hou.applicationVersionString(),kind.description(),plugin.path)
 """
 if __name__=="__main__":

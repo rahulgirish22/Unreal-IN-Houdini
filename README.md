@@ -6,8 +6,15 @@ Navigate a scene in Unreal directly from Solaris. Display the Unreal IN Houdini 
 
 | Viewport | Long edge | Internal screen percentage | Ray Reconstruction |
 | --- | --- | --- | --- |
-| Moving or playing | Up to 1500 px | 50% | Off |
-| Still for 2.5 seconds | Up to 4096 px, 9.44 MP cap | 66.67% | Requested when supported |
+| Free view, moving or playing | Up to 1500 px | 50% | Off |
+| Free view, still for 2.5 seconds | Up to 4096 px, 9.44 MP cap | 66.67% | Requested when supported |
+| Scene camera | Stable output up to 4096 px, 9.44 MP cap | UE scales from 50% moving to 66.67% still | Requested when supported |
+
+### Camera and TAB menu update
+
+A selected Solaris camera uses Unreal's internal resolution scaling. This avoids a timed settings recook that can interrupt a camera edit. At UHD, transferring full-size frames may be slower than free navigation. The plugin leaves camera transforms, keyframes and render camera targets alone. Check by locking a camera to the view, dollying in, waiting five seconds and comparing the framing. Repeat with a second camera and then in free perspective.
+
+Registration and first portable launch update the embedded TAB labels and submenus to **Unreal IN Houdini**. Internal operator IDs remain compatible with saved scenes. Restart Houdini after updating.
 
 The source resolution is an upper bound. Set 3840 × 2160 on the LOP for UHD. Lighting stays under your control. The automatic policy is for the real-time Unreal viewport with the settings LOP displayed. It does not run in headless renders. Use **Unreal IN Houdini → Check Materials** on a selected LOP to inspect MaterialX, OpenPBR, USD Preview Surface and displacement connections.
 

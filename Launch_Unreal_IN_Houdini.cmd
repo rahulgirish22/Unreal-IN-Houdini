@@ -43,6 +43,10 @@ if errorlevel 1 goto failedsettings
 move /y "%HDUE%\Generated\hdue_rendersettings.hda" "%INTEGRATION%\otls\hdue_rendersettings.hda" >nul
 if errorlevel 1 goto failedsettings
 :ready
+if exist "%HDUE%\Generated\labels-v1.ok" goto launch
+"%HFS%\bin\hython.exe" "%HDUE%\brand_assets.py" >>"%HDUE%\settings.log" 2>&1
+if errorlevel 1 goto failedsettings
+:launch
 start "" "%HFS%\bin\hindie.exe"
 exit /b 0
 :fail

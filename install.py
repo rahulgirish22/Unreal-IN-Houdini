@@ -39,7 +39,7 @@ def apply(out):
     py=h/'python3.13libs'
     if not (py/'hdue_houdini.py').is_file():
         raise ValueError('Missing Houdini 22 integration.')
-    for name in ('Register_Houdini.cmd','register_package.py','make_settings.py','Launch_Unreal_IN_Houdini.cmd','README.md','LICENSE'):
+    for name in ('Register_Houdini.cmd','register_package.py','brand_assets.py','make_settings.py','Launch_Unreal_IN_Houdini.cmd','README.md','LICENSE'):
         shutil.copyfile(HERE/name,out/name)
     for name in ('unreal_viewport.py','materials_check.py','uiready.py'):
         shutil.copyfile(HERE/name,py/name)

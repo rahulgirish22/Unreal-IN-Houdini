@@ -15,10 +15,16 @@ _dlss = False
 _rr = False
 _reason = "Waiting for Unreal"
 
+def scene_camera(vp):
+    path = str(vp.cameraPath() or "")
+    return path not in ("", "/") and "__HoudiniFreeCamera__" not in path
+
 def apply(stage, state, frame):
     if not state:
         return
-    idle, dlss, rr = state
+    quality, dlss, rr = state
+    native = quality == "camera"
+    idle = native or quality
     path = stage.GetMetadata("renderSettingsPrimPath")
     prim = stage.GetPrimAtPath(path) if path else None
     if not prim or not prim.IsA(UsdRender.Settings):
@@ -45,11 +51,13 @@ def apply(stage, state, frame):
     frames = (warm.Get(frame) if warm else None) or 8
     prim.CreateAttribute("unreal:warmupFrames",t.Int).Set(max(1,min(8,frames)) if idle else 8)
     values = [
-        ("HdUE:InteractiveResolution", t.Bool, False),
+        ("HdUE:InteractiveResolution", t.Bool, native),
         ("AntiAliasingMethod", t.Int, 4),
         ("ScreenPercentage", t.Float, 66.67 if idle else 50.),
         ("NGX:DLSS:Enable", t.Bool, dlss),
         ("HdUE:DLSS:RayReconstruction", t.Bool, bool(dlss and rr and idle))]
+    if native:
+        values.append(("HdUE:InteractiveScreenPercentage", t.Float, 50.))
     if not idle:
         values.extend([("RayTracing:Shadows", t.Bool, False),("Shadow:Virtual:Enable", t.Bool, True)])
     for key,typ,value in values:
@@ -130,6 +138,13 @@ def tick():
                 _dlss,_rr,_reason = capabilities()
             except Exception as exc:
                 _dlss,_rr,_reason = False,False,"TSR: "+str(exc)
+        # Re-cooking the displayed LOP at the end of a camera drag can
+        # reload the authored transform. Keep the render product stable and
+        # let the UE bridge change only its internal sampling while moving.
+        if scene_camera(vp):
+            _last = None
+            update(node, ("camera", _dlss, _rr))
+            return
         cam = vp.defaultCamera()
         pose = (vp.cameraPath(),hou.frame(),tuple(round(x,6) for x in
             (tuple(vp.viewTransform().asTuple())+(cam.focalLength(),cam.orthoWidth())+
@@ -147,5 +162,5 @@ def tick():
 def diagnostics():
     import hou
     state = _active.cachedUserData(_KEY) if _active is not None else None
-    status = ("Idle" if state[0] else "Moving") if state else "Display Unreal IN Houdini Render Settings in an Unreal viewport"
+    status = ("Scene camera (native scaling)" if state[0]=="camera" else "Idle" if state[0] else "Moving") if state else "Display Unreal IN Houdini Render Settings in an Unreal viewport"
     hou.ui.displayMessage("Unreal IN Houdini 1.0.0 | Rahul Girish\n"+status+"\n"+_reason,title="Unreal IN Houdini")
